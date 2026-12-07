@@ -165,6 +165,49 @@ def requires_grad(model, flag=True):
         p.requires_grad = flag
 
 
+def load_checkpoint_weights(target_model, src_state, num_classes, finetune, logger, rank=0):
+    """Load checkpoint weights, adapting label embeddings (and pos_embed if needed) when --finetune is set."""
+    if not finetune:
+        target_model.load_state_dict(src_state)
+        return
+
+    model_state = target_model.state_dict()
+    adapted_state = dict(src_state)
+
+    emb_key = "y_embedder.embedding_table.weight"
+    if emb_key in adapted_state and emb_key in model_state:
+        src_emb = adapted_state[emb_key]
+        dst_emb = model_state[emb_key]
+        if src_emb.shape != dst_emb.shape:
+            assert src_emb.shape[1] == dst_emb.shape[1], (
+                f"Hidden size mismatch for {emb_key}: {src_emb.shape} vs {dst_emb.shape}. "
+                "Make sure --model matches the checkpoint architecture."
+            )
+            new_emb = dst_emb.clone()
+            # Copy trained unconditional embedding (class 0) to all new conditional classes,
+            # and preserve the CFG null embedding at the last row if present.
+            new_emb[:num_classes] = src_emb[0].unsqueeze(0).expand(num_classes, -1)
+            if dst_emb.shape[0] == num_classes + 1 and src_emb.shape[0] > 1:
+                new_emb[-1] = src_emb[-1]
+            adapted_state[emb_key] = new_emb
+            if rank == 0:
+                logger.info(
+                    f"Adapted {emb_key} from {tuple(src_emb.shape)} to {tuple(new_emb.shape)} "
+                    "(initialized classes from ckpt class 0 and preserved null token)."
+                )
+
+    if "pos_embed" in adapted_state and "pos_embed" in model_state:
+        if adapted_state["pos_embed"].shape != model_state["pos_embed"].shape:
+            if rank == 0:
+                logger.info(
+                    f"Skipping pos_embed {tuple(adapted_state['pos_embed'].shape)} -> "
+                    f"keeping target shape {tuple(model_state['pos_embed'].shape)} for new image size."
+                )
+            adapted_state["pos_embed"] = model_state["pos_embed"]
+
+    target_model.load_state_dict(adapted_state, strict=True)
+
+
 def cleanup():
     """
     End DDP training.
@@ -269,14 +312,16 @@ def main(args):
             logger.info(f"Loading checkpoint from {args.ckpt}...")
         checkpoint = torch.load(args.ckpt, map_location="cpu")
         if "ema" in checkpoint and "model" in checkpoint:
-            model.load_state_dict(checkpoint["model"])
-            ema.load_state_dict(checkpoint["ema"])
+            model_state = checkpoint["model"]
+            ema_state = checkpoint["ema"]
         elif "ema" in checkpoint:
-            model.load_state_dict(checkpoint["ema"])
-            ema.load_state_dict(checkpoint["ema"])
+            model_state = checkpoint["ema"]
+            ema_state = checkpoint["ema"]
         else:
-            model.load_state_dict(checkpoint)
-            ema.load_state_dict(checkpoint)
+            model_state = checkpoint
+            ema_state = checkpoint
+        load_checkpoint_weights(model, model_state, args.num_classes, args.finetune, logger, rank=rank)
+        load_checkpoint_weights(ema, ema_state, args.num_classes, args.finetune, logger, rank=rank)
         if rank == 0:
             logger.info(f"Successfully loaded checkpoint from {args.ckpt}")
 
@@ -324,6 +369,9 @@ def main(args):
     logger.info(f"Dataset contains {len(dataset):,} images ({args.data_path})")
     logger.info(f"Class mapping: {dataset.class_to_idx}")
     logger.info(f"Number of classes: {len(dataset.classes)}")
+    assert len(dataset.classes) <= args.num_classes, (
+        f"Dataset has {len(dataset.classes)} classes, which exceeds --num-classes {args.num_classes}."
+    )
     # Prepare models for training:
     if args.ckpt is None:
         update_ema(ema, model.module, decay=0)  # Ensure EMA is initialized with synced weights
@@ -515,6 +563,8 @@ if __name__ == "__main__":
     parser.add_argument("--wandb", action="store_true")
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a custom SiT checkpoint")
+    parser.add_argument("--finetune", action="store_true",
+                        help="Adapt mismatched label embeddings (and pos_embed if resolution changed) when fine-tuning a checkpoint on a new number of classes.")
 
     parse_transport_args(parser)
     args = parser.parse_args()
